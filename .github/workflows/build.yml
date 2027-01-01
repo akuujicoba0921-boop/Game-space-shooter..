@@ -1,0 +1,80 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Build APK
+        run: |
+          set -euo pipefail
+          rm -rf work out GalaxyShooter.apk
+
+          # 1. Pakai ZIP terbaru kalau ada, kalau tidak pakai file di repo
+          ZIP=$(find . -iname '*.zip' -not -path './.git/*' -print0 | while IFS= read -r -d '' f; do
+            printf '%s\t%s\n' "$(git log -1 --format=%ct -- "$f")" "$f"
+          done | sort -n | tail -n 1 | cut -f2-)
+          ROOT=.
+          if [ -n "$ZIP" ]; then
+            echo "Memakai ZIP: $ZIP"
+            unzip -o -q "$ZIP" -d work
+            ROOT=work
+          fi
+
+          MANIFEST=$(find "$ROOT" -name AndroidManifest.xml -not -path './.git/*' -print -quit)
+          [ -n "$MANIFEST" ] || { echo "::error::AndroidManifest.xml tidak ditemukan. Upload GalaxyShooter.zip ke repo."; exit 1; }
+          SRC=$(dirname "$MANIFEST")
+          for f in index.html MainActivity.java; do
+            [ -f "$SRC/$f" ] || { echo "::error::File $f tidak ada di $SRC"; exit 1; }
+          done
+
+          # 2. Alat Android yang sudah tersedia di server GitHub
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          [ -x "$BT/d8" ] || BT=$(ls -d "$ANDROID_HOME"/build-tools/[0-9]* | sort -V | tail -n 1)
+          JAR="$ANDROID_HOME/platforms/android-35/android.jar"
+          [ -f "$JAR" ] || JAR=$(ls "$ANDROID_HOME"/platforms/android-[0-9]*/android.jar | sort -V | tail -n 1)
+          echo "build-tools: $BT"
+          echo "platform: $JAR"
+
+          # 3. Rakit APK
+          mkdir -p out/classes out/assets
+          cp "$SRC/index.html" out/assets/
+          RES=()
+          if [ -d "$SRC/res" ]; then "$BT/aapt2" compile --dir "$SRC/res" -o out/res.zip; RES=(out/res.zip); fi
+          "$BT/aapt2" link -o out/base.apk "${RES[@]}" -I "$JAR" --manifest "$SRC/AndroidManifest.xml" -A out/assets \
+            --min-sdk-version 24 --target-sdk-version 35 \
+            --version-code "${GITHUB_RUN_NUMBER:-1}" --version-name 1.0
+          javac -encoding utf-8 -source 8 -target 8 -classpath "$JAR" -d out/classes "$SRC/MainActivity.java"
+          "$BT/d8" --min-api 24 --lib "$JAR" --output out $(find out/classes -name '*.class')
+          zip -q -j out/base.apk out/classes.dex
+          "$BT/zipalign" -f 4 out/base.apk out/aligned.apk
+
+          # 4. Tanda tangan dengan kunci tetap, supaya update tidak perlu hapus aplikasi
+          KS="$SRC/debug.keystore"
+          if [ ! -f "$KS" ]; then
+            KS=out/debug.keystore
+            keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias key \
+              -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Galaxy Shooter"
+          fi
+          "$BT/apksigner" sign --ks "$KS" --ks-key-alias key --ks-pass pass:android --key-pass pass:android \
+            --out GalaxyShooter.apk out/aligned.apk
+          "$BT/apksigner" verify GalaxyShooter.apk
+          ls -lh GalaxyShooter.apk
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: GalaxyShooter-APK
+          path: GalaxyShooter.apk
+          if-no-files-found: error
